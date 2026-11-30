@@ -1,0 +1,11 @@
+# Databricks App: Forecast Intelligence assistant
+command: ["streamlit", "run", "app.py", "--server.headless", "true"]
+env:
+  - name: FI_CATALOG
+    value: "workspace"
+  - name: FI_SCHEMA
+    value: "forecast_intel"
+  - name: FI_LLM_ENDPOINT
+    value: "databricks-meta-llama-3-3-70b-instruct"
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: "sql-warehouse"        # add the SQL warehouse as an app resource named sql-warehouse

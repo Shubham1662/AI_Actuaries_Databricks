@@ -1,0 +1,62 @@
+{
+  "issue": {
+    "issue_id": "2026-09|Region|Central|MA_RAR_COMPUTED",
+    "line": "MA Risk Adjusted Revenue non-ESRD: Computed",
+    "line_code": "MA_RAR_COMPUTED",
+    "where": "Region: Central",
+    "month": "September 2026",
+    "basis": "vs latest forecast",
+    "direction": "Unfavorable",
+    "priority": "P1",
+    "role": "Driver (line item)"
+  },
+  "facts [DETERMINISTIC]": {
+    "variance_this_month": "-$3.0M",
+    "variance_pct_this_month": "-2.6%",
+    "variance_ytd": "-$8.1M",
+    "months_in_a_row": 3,
+    "estimated_full_year_impact": "-$16.7M"
+  },
+  "decomposition [DETERMINISTIC]": {
+    "volume_mix_rate": {
+      "volume_effect": "$63K",
+      "mix_effect": "-$16K",
+      "rate_effect": "-$3.1M"
+    },
+    "ma_revenue_drivers": {
+      "membership_effect": "$63K",
+      "county_rate_effect": "-$3K",
+      "risk_score_effect": "-$3.1M",
+      "risk_score_actual": "1.079",
+      "risk_score_forecast": "1.108",
+      "risk_score_change": "-2.6%"
+    },
+    "where_it_sits": {
+      "MI": "-$1.6M",
+      "OH": "-$1.4M"
+    }
+  },
+  "statistics [STATISTICAL]": {
+    "typical_monthly_miss_pct": "0.1%",
+    "z_vs_history": -14.3,
+    "unusual_vs_history": true,
+    "prob_material_unfavorable_miss_in_3_months": "100%",
+    "moves_with (association only)": {
+      "MEMBERSHIP": 0.71
+    }
+  },
+  "ml [ML]": {
+    "max_anomaly_score_0_to_1": 0.36,
+    "flagged_by_isolation_forest": false
+  },
+  "candidate_events [POSSIBLE_EXPLANATION]": [
+    {
+      "event_id": "EV05",
+      "month": "2026-07-01",
+      "description": "Mid-year risk-score sweep posted (2026 dates of service), with retro adjustment",
+      "source": "CMS MMR / finance",
+      "match_score": 0.7
+    }
+  ],
+  "caveats": []
+}

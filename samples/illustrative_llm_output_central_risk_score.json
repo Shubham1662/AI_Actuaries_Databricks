@@ -1,0 +1,13 @@
+{
+  "headline": "Central MA revenue is -$3.0M (-2.6%) vs forecast because risk scores came in lower",
+  "what_happened": "In September 2026, Central's computed MA risk-adjusted revenue was -$3.0M (-2.6%) vs the latest forecast, the third month in a row, and -$8.1M year to date.",
+  "drivers": [
+    {"statement": "Almost the whole gap is a risk-score effect of -$3.1M: the average risk score is 1.079 against 1.108 forecast (-2.6%). Membership ($63K) and county rate (-$3K) are on forecast.", "evidence_type": "DATA_SUPPORTED", "evidence_refs": ["ma_revenue_drivers"]},
+    {"statement": "The gap began in July and may reflect the mid-year risk-score sweep posted that month (EV05).", "evidence_type": "POSSIBLE_EXPLANATION", "evidence_refs": ["EV05"]},
+    {"statement": "Lower diagnosis capture among new members could explain the lower scores; test by comparing chart-review coverage for 2026 enrollees in OH and MI with prior years.", "evidence_type": "HYPOTHESIS", "evidence_refs": []}
+  ],
+  "business_impact": "Estimated full-year impact is -$16.7M; a miss this size is far outside the line's typical 0.1% monthly error.",
+  "recommended_checks": ["Risk adjustment: confirm the sweep result by contract (H2001, H2002).", "Actuarial: carry the lower score in the December reforecast."],
+  "confidence": "High",
+  "caveats": []
+}

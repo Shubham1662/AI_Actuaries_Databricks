@@ -1,0 +1,14 @@
+bundle:
+  name: forecast-intel
+include:
+  - resources/*.yml
+targets:
+  free:            # Databricks Free Edition (serverless only)
+    mode: development
+    default: true
+    workspace:
+      host: https://<your-free-edition-workspace>.cloud.databricks.com
+  client:          # client workspace — set catalog/schema via env vars FI_CATALOG / FI_SCHEMA in the job or a config notebook
+    mode: production
+    workspace:
+      host: https://<client-workspace-host>

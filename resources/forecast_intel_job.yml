@@ -1,0 +1,38 @@
+# Databricks Asset Bundle job: monthly Forecast Intelligence refresh.
+# Deploy with:  databricks bundle deploy  (see databricks.yml)   Free Edition: max 5 concurrent tasks — this job runs tasks in sequence.
+resources:
+  jobs:
+    forecast_intel_monthly:
+      name: forecast-intel-monthly
+      schedule:
+        quartz_cron_expression: "0 0 7 12 * ?"     # 07:00 on the 12th, after the actuals load
+        timezone_id: "America/New_York"
+      tasks:
+        - task_key: phase1_variance
+          notebook_task: { notebook_path: ../notebooks/10_phase1_variance_and_alerts.py }
+        - task_key: phase1_cards
+          depends_on: [ { task_key: phase1_variance } ]
+          notebook_task: { notebook_path: ../notebooks/11_phase1_insight_cards.py }
+        - task_key: phase2_drivers
+          depends_on: [ { task_key: phase1_variance } ]
+          notebook_task: { notebook_path: ../notebooks/20_phase2_driver_analysis.py }
+        - task_key: phase2_priority
+          depends_on: [ { task_key: phase2_drivers } ]
+          notebook_task: { notebook_path: ../notebooks/21_phase2_risk_and_priority.py }
+        - task_key: phase2_explanations
+          depends_on: [ { task_key: phase2_priority } ]
+          notebook_task: { notebook_path: ../notebooks/22_phase2_llm_explanations.py }
+        - task_key: phase3_knowledge_base
+          depends_on: [ { task_key: phase2_explanations } ]
+          notebook_task: { notebook_path: ../notebooks/30_phase3_knowledge_base.py }
+        - task_key: phase3_scenarios_tools
+          depends_on: [ { task_key: phase3_knowledge_base } ]
+          notebook_task: { notebook_path: ../notebooks/31_phase3_tools_and_agents.py }
+        - task_key: phase3_summary_hitl
+          depends_on: [ { task_key: phase3_scenarios_tools }, { task_key: phase1_cards } ]
+          notebook_task: { notebook_path: ../notebooks/32_phase3_exec_summary_and_hitl.py }
+        - task_key: powerbi_views
+          depends_on: [ { task_key: phase3_summary_hitl } ]
+          notebook_task: { notebook_path: ../notebooks/40_powerbi_semantic_views.py }
+      email_notifications:
+        on_failure: [ "you@example.com" ]

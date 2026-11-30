@@ -1,0 +1,6 @@
+{
+  "headline": "Central revenue fell $4.2M because of coding problems",
+  "what_happened": "Central revenue dropped 3.5% in September 2026.",
+  "drivers": [{"statement": "The mid-year sweep cut revenue (EV05).", "evidence_type": "DATA_SUPPORTED", "evidence_refs": ["EV05"]}],
+  "business_impact": "About $40M a year.", "recommended_checks": [], "confidence": "High", "caveats": []
+}

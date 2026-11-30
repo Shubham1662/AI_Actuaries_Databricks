@@ -1,0 +1,20 @@
+{
+  "illustrative_llm_output_central_risk_score.json": {
+    "grounding_pass": true,
+    "ungrounded_numbers": [],
+    "label_fixes": [],
+    "n_hypotheses": 1
+  },
+  "bad_llm_output_example.json": {
+    "grounding_pass": false,
+    "ungrounded_numbers": [
+      "$4.2M",
+      "$40M",
+      "3.5%"
+    ],
+    "label_fixes": [
+      "event-based driver relabelled POSSIBLE_EXPLANATION"
+    ],
+    "n_hypotheses": 0
+  }
+}
