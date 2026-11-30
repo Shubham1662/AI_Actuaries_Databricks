@@ -195,13 +195,16 @@ for c, grp in cards_df.groupby("category_order"):
 
 # DATABRICKS-ONLY: optional AI rewrite of each card with ai_query (needs a Foundation Model endpoint)
 # The prompt forbids new numbers and causes. Section 3 of the handbook explains why: Phase 1 is "what", not "why".
-spark.sql(f"""
-CREATE OR REPLACE TABLE {fqn('gold_insight_cards')} AS
-SELECT * EXCEPT (insight_text_ai),
-  ai_query('{LLM_ENDPOINT}',
-    CONCAT('Rewrite this finding as one short sentence for a health-plan executive. ',
-           'Keep every number exactly as written. Do not add causes, numbers or advice. Finding: ', insight_text),
-    modelParameters => named_struct('temperature', 0.0, 'max_tokens', 120)) AS insight_text_ai
-FROM {fqn('gold_insight_cards')}
-""")
+# v2: compute into pandas first, then overwrite (avoids reading and replacing the same table in one statement)
+if USE_LLM:
+    rewritten = spark.sql(f"""
+    SELECT * EXCEPT (insight_text_ai),
+      ai_query('{LLM_ENDPOINT}',
+        CONCAT('Rewrite this finding as one short sentence for a health-plan executive. ',
+               'Keep every number exactly as written. Do not add causes, numbers or advice. Finding: ', insight_text),
+        modelParameters => named_struct('temperature', 0.0, 'max_tokens', 120),
+        failOnError => false).result AS insight_text_ai
+    FROM {fqn('gold_insight_cards')}
+    """).toPandas()
+    save_table(rewritten, "gold_insight_cards", "Phase 1 insight statements (template-based, with AI rewording)")
 display(spark.table(fqn("gold_insight_cards")).select("category", "insight_text", "insight_text_ai"))

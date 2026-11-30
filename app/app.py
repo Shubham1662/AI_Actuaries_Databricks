@@ -25,6 +25,11 @@ def q(query, params=None):
         c.execute(query, params or {})
         return c.fetchall_arrow().to_pandas()
 
+def run(statement, params=None):
+    """v2: for UPDATE / INSERT (no result set to fetch)."""
+    with conn().cursor() as c:
+        c.execute(statement, params or {})
+
 st.title("Forecast Intelligence — Summit Medicare")
 tab1, tab2, tab3, tab4 = st.tabs(["Issues & explanations", "Ask", "What-if", "Approvals"])
 
@@ -83,7 +88,7 @@ with tab4:
         comment = st.text_area("Reason (required)")
         user = st.context.headers.get("X-Forwarded-Email", "unknown")       # the signed-in user, forwarded by Databricks Apps
         if st.button("Record decision", disabled=not comment):
-            q(f"UPDATE {FQ('gold_recommendations')} SET status=:d, reviewer=:u, decision_ts=current_timestamp(), decision_comment=:c WHERE rec_id=:r",
+            run(f"UPDATE {FQ('gold_recommendations')} SET status=:d, reviewer=:u, decision_ts=current_timestamp(), decision_comment=:c WHERE rec_id=:r",
               {"d": decision, "u": user, "c": comment, "r": rid})
-            q(f"INSERT INTO {FQ('recommendation_audit')} VALUES (:r, :d, :u, :c, current_timestamp())", {"r": rid, "d": decision, "u": user, "c": comment})
+            run(f"INSERT INTO {FQ('recommendation_audit')} (rec_id, decision, reviewer, comment, decision_ts) VALUES (:r, :d, :u, :c, current_timestamp())", {"r": rid, "d": decision, "u": user, "c": comment})
             st.success(f"{rid} → {decision} by {user}")

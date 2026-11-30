@@ -417,6 +417,7 @@ save_table(fc_comp, "fact_forecast_components", "Forecast component amounts (USD
 save_table(events, "fact_business_events", "Business event log used as candidate explanations")
 save_table(kb_documents, "kb_documents", "Synthetic memos for retrieval (Phase 3)")
 
+refresh_periods()   # sets REPORT_MONTH / LATEST_FORECAST / BUDGET_VERSION from the new tables
 for t in ["dim_plan", "dim_component", "dim_forecast_version", "fact_actual_drivers", "fact_actual_components",
           "fact_forecast_drivers", "fact_forecast_components", "fact_business_events", "kb_documents"]:
     print(f"{t:26s} {spark.table(fqn(t)).count():>8,} rows")

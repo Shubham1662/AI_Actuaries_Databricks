@@ -39,50 +39,63 @@ def M(x): return f"${abs(x)/1e6:,.1f}M"
 
 # COMMAND ----------
 
-P = pri[pri.issue_role.str.startswith("Driver") & pri.priority.isin(["P1", "P2"])]
-def issue(code, member=None):
-    x = P[(P.component_code == code) & ((P.member == member) if member else True)]
-    return x.issue_id.iloc[0] if len(x) else None
+# v2: generic playbook keyed by line, applied to whatever P1/P2 drivers the data produces (no hard-coded regions or stories).
+PLAYBOOK = {
+  "FFS_INPATIENT":   ("Explain and re-base inpatient unit cost ({where})",
+                      "Provider contracting to confirm rate changes; actuarial to reflect them in the next reforecast.", "Provider Contracting + Actuarial"),
+  "MA_RAR_COMPUTED": ("Close the risk-score gap ({where})",
+                      "Risk adjustment to review documentation and chart-review coverage; actuarial to carry the lower score until recovered.", "Risk Adjustment + Actuarial"),
+  "PARTB_NET_PAID":  ("Manage Part B drug cost growth ({where})",
+                      "Clinical pharmacy to review prior authorisation and site-of-care steering; actuarial to update the Part B trend.", "Clinical Pharmacy + Utilisation Management"),
+  "PD_BRAND":        ("Re-base Part D brand and specialty trend ({where})",
+                      "PBM/pharmacy to review utilisation management for the fastest-growing drugs; actuarial to re-base Part D net of risk share.", "Pharmacy (PBM) + Actuarial"),
+}
+PLAYBOOK["PD_SPECIALTY"] = PLAYBOOK["PD_BRAND"]
+DEFAULT = ("Investigate the {line} variance ({where})", "Line owner to confirm the cause; actuarial to decide whether to reforecast.", "Actuarial")
 
-recs = []
-def rec(rid, issue_id, title, action, owner, rationale, impact, impact_type, assumptions, evidence):
-    if issue_id is None:
-        return
-    recs.append(dict(rec_id=rid, issue_id=issue_id, title=title, action=action, owner=owner, rationale=rationale,
-                     expected_impact_usd=float(impact), impact_type=impact_type, assumptions=assumptions,
-                     evidence_refs=evidence, created_by="rules playbook", created_ts=datetime(2026, 11, 12, 7, 0),
-                     status="Pending review", reviewer=None, decision_ts=None, decision_comment=None))
+ev = spark.table(fqn("gold_event_matches")).toPandas()
+P = pri[pri.issue_role.str.startswith("Driver") & pri.priority.isin(["P1", "P2"]) & pri.level.isin(["Total", "Region"])]
+P = P.sort_values("priority_score", ascending=False)
+recs, used = [], set()
+for r in P.itertuples():
+    title_t, action, owner = PLAYBOOK.get(r.component_code, DEFAULT)
+    where = "all regions" if r.level == "Total" else r.member
+    key = (title_t, where)
+    if key in used or len(recs) >= 6:
+        continue
+    used.add(key)
+    sc = scen[scen.issue_id == r.issue_id] if "issue_id" in scen else scen.iloc[0:0]
+    persist = sc[sc.scenario_kind == "persists"]
+    half = sc[sc.scenario_kind == "half recovered"]
+    if len(persist):
+        impact, itype = float(persist.margin_change.iloc[0]), "Exposure if unaddressed"
+        assume = f"Latest measured gap persists over {persist.horizon.iloc[0]}; half recovery is worth {M(float(half.margin_change.iloc[0]) - impact)}" if len(half) else "Latest measured gap persists"
+    else:
+        impact, itype, assume = float(r.impact_usd or 0), "Exposure (full-year run-rate)", "Rolling 3-month run-rate to year end plus YTD"
+    evs = ev[ev.issue_id.eq(r.issue_id)] if "issue_id" in ev else ev[(ev.component_code == r.component_code) & (ev.member == r.member)]
+    evs = evs.sort_values("match_score", ascending=False)
+    ev_txt = f"; may relate to {evs.event_id.iloc[0]} (POSSIBLE_EXPLANATION)" if len(evs) and evs.match_score.iloc[0] >= 0.5 else ""
+    rationale = (f"{r.component_name} {where}: {M(r.variance_total)} {'above' if r.variance_total > 0 else 'below'} the latest forecast in "
+                 f"{pd.Timestamp(r.month):%B %Y}, {int(abs(r.streak_months))} month(s) in a row (DATA_SUPPORTED){ev_txt}.")
+    recs.append(dict(rec_id=f"R{len(recs)+1}", issue_id=r.issue_id, title=title_t.format(where=where, line=r.component_name), action=action,
+                     owner=owner, rationale=rationale, expected_impact_usd=impact, impact_type=itype, assumptions=assume,
+                     evidence_refs="gold_issue_priority; gold_scenarios; gold_event_matches", created_by="rules playbook",
+                     created_ts=pd.Timestamp.now(), status="Pending review", reviewer=None, decision_ts=None, decision_comment=None))
 
-rec("R1", issue("FFS_INPATIENT", "Central"), "Reflect the Central hospital contract in the next reforecast",
-    "Provider contracting to confirm the effective rate change; actuarial to load it into the December reforecast and test the 2027 value-based terms.",
-    "Provider Contracting + Actuarial", "Central inpatient cost per admit is up about 9% while admissions are not up (DATA_SUPPORTED); timing matches contract EV04 (POSSIBLE_EXPLANATION).",
-    S.loc["B. Central inpatient contract", "margin_change"], "Exposure if unaddressed", "September unit-cost gap persists Nov 2026 - Jun 2027", "gold_inpatient_drivers; EV04; DOC04")
-rec("R2", issue("MA_RAR_COMPUTED", "Central"), "Close the Central risk-score gap before the final sweep",
-    "Risk adjustment to review documentation and chart-review coverage for new Central members; actuarial to carry the lower score in the reforecast until recovered.",
-    "Risk Adjustment + Actuarial", "Central risk score is 2.6% below forecast; the whole MA revenue miss is a risk-score effect (DATA_SUPPORTED); timing matches the mid-year sweep EV05 (POSSIBLE_EXPLANATION).",
-    S.loc["A. Central risk-score gap persists", "margin_change"], "Exposure if unaddressed", "September risk-score gap persists Nov 2026 - Jun 2027", "gold_revenue_drivers; EV05; DOC03")
-rec("R3", issue("PARTB_NET_PAID"), "Site-of-care steering and prior authorisation for new Part B infusions",
-    "Clinical pharmacy to update prior-authorisation criteria and steer infusions to lower-cost sites; actuarial to raise the Part B trend in the reforecast.",
-    "Clinical Pharmacy + Utilisation Management", "Part B net paid doubled vs forecast in September across all regions (DATA_SUPPORTED); timing matches new infusion launches EV06 (POSSIBLE_EXPLANATION).",
-    S.loc["E. Half of the Part B surge reversed by site-of-care steering", "margin_change"] - S.loc["C. Part B drug run-rate persists", "margin_change"],
-    "Estimated benefit (assumption-based)", "Steering reverses half of the September Part B surge; full exposure if nothing is done is in scenario C", "gold_scenarios C and E; EV06; DOC05")
-rec("R4", issue("PD_BRAND"), "Re-base Part D brand and specialty trend and review GLP-1 utilisation management",
-    "PBM and pharmacy to review GLP-1 and specialty utilisation-management options; actuarial to re-base Part D in the reforecast, net of the risk-share offset.",
-    "Pharmacy (PBM) + Actuarial", "Part D brand and specialty are 5.1% above the reforecast and the miss is rate-driven (DATA_SUPPORTED); Part D risk share moves with it (association, r = 0.77) and offsets part.",
-    S.loc["D. Part D brand+specialty run-rate", "margin_change"], "Exposure if unaddressed", "September Part D run-rate persists; risk-share offset approximated", "gold_volume_mix_rate; gold_metric_correlations; EV02; DOC06")
 oct_um = var[(var.month == REPORT) & (var.level == "Total") & (var.basis == "vs Latest Forecast") & (var.component_code == "UNDERWRITING_MARGIN")]
-if len(oct_um):
-    recs.append(dict(rec_id="R5", issue_id=f"{REPORT:%Y-%m}|Total|Summit Medicare|UNDERWRITING_MARGIN",
-                     title="Do not book the October margin 'gain' yet",
-                     action="Finance to hold the October favourable variance out of the outlook until claims are at least 97% complete (expected after December run-out).",
+if len(oct_um) and bool(oct_um.is_preliminary.iloc[0]) and oct_um.variance_total.iloc[0] > 0:
+    recs.append(dict(rec_id=f"R{len(recs)+1}", issue_id=f"{REPORT:%Y-%m}|Total|{oct_um.member.iloc[0]}|UNDERWRITING_MARGIN",
+                     title=f"Do not book the {REPORT:%B} margin gain yet",
+                     action="Finance to hold the favourable variance out of the outlook until claims are at least 97% complete.",
                      owner="Finance + Actuarial",
-                     rationale=f"October claims are {oct_um.claims_completion_pct.iloc[0]:.0%} complete; FFS lines are below forecast by about the same amount (DATA_SUPPORTED).",
+                     rationale=f"{REPORT:%B %Y} claims are {oct_um.claims_completion_pct.iloc[0]:.0%} complete (DATA_SUPPORTED).",
                      expected_impact_usd=float(oct_um.variance_total.iloc[0]), impact_type="Provisional (data maturity)",
-                     assumptions="Completion pattern per methodology memo DOC01", evidence_refs="gold_forecast_variance; EV07; DOC01",
-                     created_by="rules playbook", created_ts=datetime(2026, 11, 12, 7, 0), status="Pending review",
+                     assumptions="Claims completion pattern per the methodology", evidence_refs="gold_forecast_variance",
+                     created_by="rules playbook", created_ts=pd.Timestamp.now(), status="Pending review",
                      reviewer=None, decision_ts=None, decision_comment=None))
 recs_df = pd.DataFrame(recs)
-save_table(recs_df, "gold_recommendations", "Proposed actions awaiting human review")
+save_table(recs_df, "gold_recommendations", "Proposed actions awaiting human review",
+           types={"reviewer": "string", "decision_ts": "timestamp", "decision_comment": "string", "created_ts": "timestamp"})
 print(recs_df[["rec_id", "title", "owner", "impact_type"]].assign(impact=recs_df.expected_impact_usd.map(M)).to_string(index=False))
 
 # COMMAND ----------
@@ -94,18 +107,23 @@ print(recs_df[["rec_id", "title", "owner", "impact_type"]].assign(impact=recs_df
 # COMMAND ----------
 
 def decide(rec_id, decision, reviewer, comment=""):
+    """Record a human decision. v2: parameter markers instead of string formatting (safe with quotes in comments)."""
     assert decision in ("Approved", "Rejected", "Needs more evidence")
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    spark.sql(f"""UPDATE {fqn('gold_recommendations')} SET status = '{decision}', reviewer = '{reviewer}',
-                  decision_ts = TIMESTAMP'{now}', decision_comment = {json.dumps(comment)} WHERE rec_id = '{rec_id}'""")
-    audit = pd.DataFrame([dict(rec_id=rec_id, decision=decision, reviewer=reviewer, comment=comment, decision_ts=pd.Timestamp(now))])
-    spark.createDataFrame(audit).write.mode("append").saveAsTable(fqn("recommendation_audit"))
+    spark.sql(f"""UPDATE {fqn('gold_recommendations')}
+                  SET status = :d, reviewer = :u, decision_ts = current_timestamp(), decision_comment = :c
+                  WHERE rec_id = :r""", args={"d": decision, "u": reviewer, "c": comment, "r": rec_id})
+    spark.sql(f"""INSERT INTO {fqn('recommendation_audit')} (rec_id, decision, reviewer, comment, decision_ts)
+                  VALUES (:r, :d, :u, :c, current_timestamp())""", args={"d": decision, "u": reviewer, "c": comment, "r": rec_id})
+
+# v2: create the audit table up front with explicit types (the app inserts into it too)
+spark.sql(f"""CREATE TABLE IF NOT EXISTS {fqn('recommendation_audit')}
+              (rec_id STRING, decision STRING, reviewer STRING, comment STRING, decision_ts TIMESTAMP)""")
 
 # COMMAND ----------
 
 # DATABRICKS-ONLY: example decisions (UPDATE needs a Delta table)
-decide("R1", "Approved", "chief.actuary@summit.example", "Contract confirmed by provider contracting.")
-decide("R3", "Needs more evidence", "pharmacy.director@summit.example", "Need drug-level split before committing to a site-of-care target.")
+decide("R1", "Approved", spark.sql("SELECT current_user() u").first().u, "Demo approval: cause confirmed by the line owner.")
+decide("R2", "Needs more evidence", spark.sql("SELECT current_user() u").first().u, "Demo: need a drug- or provider-level split first.")
 display(spark.table(fqn("gold_recommendations")).select("rec_id", "title", "status", "reviewer", "decision_comment"))
 
 # COMMAND ----------
@@ -127,8 +145,9 @@ mer = kpi("MER", "vs Latest Forecast")
 top = expl.merge(pri[["issue_id", "priority", "priority_score", "issue_role"]], on="issue_id")
 top = top[top.issue_role.str.startswith("Driver")].sort_values("priority_score", ascending=False).head(4)
 went_well = cards[cards.category == "Went well"].insight_text.head(3).tolist()
-scen_lines = [f"{k[3:]}: margin {'lower' if v < 0 else 'higher'} by {M(v)} over {S.loc[k, 'horizon']}"
-              for k, v in S.margin_change.sort_values().items() if not k.startswith("E.")]
+persist = scen[scen.scenario_kind == "persists"].sort_values("margin_change") if "scenario_kind" in scen else scen
+scen_lines = [f"{r.scenario}: margin {'lower' if r.margin_change < 0 else 'higher'} by {M(r.margin_change)} over {r.horizon}"
+              for r in persist.itertuples()]
 
 facts = {
   "latest_complete_month": f"{LATEST_COMPLETE:%B %Y}",
@@ -147,14 +166,15 @@ md = [f"# Forecast Intelligence — executive summary, {facts['latest_complete_m
       f"and {facts['margin_ytd_vs_budget']} vs budget year to date. MER was {facts['mer_actual']} against {facts['mer_forecast']} forecast.",
       "## What needs attention"] + [f"- {t}" for t in facts["top_issues"]] + \
      ["## What went well"] + [f"- {t}" for t in facts["went_well"]] + \
-     ["## Outlook if September run-rates persist (deterministic scenarios)"] + [f"- {t}" for t in facts["outlook_if_run_rates_persist"]] + \
+     [f"## Outlook if {LATEST_COMPLETE:%B} run-rates persist (deterministic scenarios)"] + [f"- {t}" for t in facts["outlook_if_run_rates_persist"]] + \
      ["## Not yet actionable", f"- {facts['not_yet_actionable']}", "## Decisions requested"] + [f"- {t}" for t in facts["decisions_requested"]]
 summary_md = "\n".join(md)
 print(summary_md)
 
 save_table(pd.DataFrame([dict(report_month=REPORT.date(), latest_complete_month=LATEST_COMPLETE.date(), summary_markdown=summary_md,
                               facts_json=json.dumps(facts), generated_by="template", grounding_pass=True,
-                              created_ts=pd.Timestamp("2026-11-12 07:05"))]), "gold_exec_summary", "Monthly executive summary")
+                              created_ts=pd.Timestamp.now())]), "gold_exec_summary", "Monthly executive summary",
+           types={"created_ts": "timestamp"})
 
 # COMMAND ----------
 
@@ -168,8 +188,10 @@ prose = client.chat.completions.create(model=LLM_ENDPOINT, temperature=0.0, max_
     {"role": "user", "content": json.dumps(facts)}]).choices[0].message.content
 nums = lambda t: {n.replace(",", "") for n in re.findall(r"\$?\d[\d,]*\.?\d*[MK%]?", t) if not re.fullmatch(r"20\d\d|\d{1,2}", n)}
 missing = nums(prose) - nums(json.dumps(facts))
-spark.sql(f"""INSERT INTO {fqn('gold_exec_summary')} VALUES (DATE'{REPORT.date()}', DATE'{LATEST_COMPLETE.date()}', {json.dumps(prose)},
-              {json.dumps(json.dumps(facts))}, '{LLM_ENDPOINT}', {str(not missing).lower()}, current_timestamp())""")
+spark.sql(f"""INSERT INTO {fqn('gold_exec_summary')}
+              VALUES (:rm, :lc, :md, :facts, :gen, :ok, current_timestamp())""",
+          args={"rm": REPORT.date(), "lc": LATEST_COMPLETE.date(), "md": prose, "facts": json.dumps(facts),
+                "gen": LLM_ENDPOINT, "ok": not missing})          # v2: parameter markers
 print("ungrounded numbers:", missing or "none")
 
 # COMMAND ----------

@@ -2,13 +2,30 @@ bundle:
   name: forecast-intel
 include:
   - resources/*.yml
+variables:
+  catalog:      { default: workspace }
+  schema:       { default: forecast_intel }
+  use_llm:      { default: "true" }
+  llm_endpoint: { default: databricks-meta-llama-3-3-70b-instruct }
 targets:
-  free:            # Databricks Free Edition (serverless only)
+  free:                         # Databricks Free Edition (serverless only)
     mode: development
     default: true
     workspace:
       host: https://<your-free-edition-workspace>.cloud.databricks.com
-  client:          # client workspace — set catalog/schema via env vars FI_CATALOG / FI_SCHEMA in the job or a config notebook
+  company_dev:                  # your organisation's workspace, development catalog
+    mode: development
+    workspace:
+      host: https://<company-workspace-host>
+    variables:
+      catalog: <team_dev_catalog>
+      use_llm: "false"          # switch on once the model endpoint is approved
+  company_prod:                 # production: deploy from CI with a service principal
     mode: production
     workspace:
-      host: https://<client-workspace-host>
+      host: https://<company-workspace-host>
+      root_path: /Workspace/Shared/.bundle/forecast-intel/prod
+    run_as:
+      service_principal_name: <application-id-of-the-job-service-principal>
+    variables:
+      catalog: <team_prod_catalog>

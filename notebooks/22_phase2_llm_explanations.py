@@ -26,6 +26,12 @@
 
 # COMMAND ----------
 
+# DATABRICKS-ONLY: v2 — make sure the OpenAI-compatible client is available (skip if your environment already has recent versions)
+# %pip install -U "databricks-sdk>=0.40" "openai>=1.40"
+# dbutils.library.restartPython()   # after a %pip install, then re-run %run ./00_config
+
+# COMMAND ----------
+
 import pandas as pd, numpy as np, json, re
 
 T = lambda n: spark.table(fqn(n)).toPandas()
@@ -258,18 +264,32 @@ def template(ev):
 
 # COMMAND ----------
 
+_client = None
 def call_llm(ev):
-    """Calls a Databricks-hosted chat model through the OpenAI-compatible client. Returns None if unavailable."""
+    """Calls a Databricks-hosted chat model through the OpenAI-compatible client. Returns None if unavailable.
+    v2: tries strict JSON schema, then plain JSON mode, then free text, because model endpoints differ in what they support."""
+    global _client
     if not USE_LLM:
         return None
     try:
-        from databricks.sdk import WorkspaceClient
-        client = WorkspaceClient().serving_endpoints.get_open_ai_client()
-        resp = client.chat.completions.create(
-            model=LLM_ENDPOINT, temperature=0.0, max_tokens=900, response_format=RESPONSE_SCHEMA,
-            messages=[{"role": "system", "content": SYSTEM_PROMPT},
-                      {"role": "user", "content": "Evidence package:\n" + json.dumps(ev, indent=1)}])
-        return json.loads(resp.choices[0].message.content)
+        if _client is None:
+            from databricks.sdk import WorkspaceClient          # needs databricks-sdk >= 0.40 and the openai package
+            _client = WorkspaceClient().serving_endpoints.get_open_ai_client()
+        msgs = [{"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": "Evidence package:\n" + json.dumps(ev, indent=1)}]
+        for fmt in (RESPONSE_SCHEMA, {"type": "json_object"}, None):
+            try:
+                kw = {"response_format": fmt} if fmt else {}
+                resp = _client.chat.completions.create(model=LLM_ENDPOINT, temperature=0.0, max_tokens=900, messages=msgs, **kw)
+                txt = resp.choices[0].message.content.strip()
+                txt = txt[txt.find("{"): txt.rfind("}") + 1]           # tolerate code fences around the JSON
+                ans = json.loads(txt)
+                if all(k in ans for k in ("headline", "what_happened", "drivers")):
+                    return ans
+            except Exception as inner:
+                last = inner
+        print("LLM returned no usable JSON, using template:", str(last)[:200])
+        return None
     except Exception as ex:
         print("LLM call failed, using template:", type(ex).__name__, str(ex)[:200])
         return None

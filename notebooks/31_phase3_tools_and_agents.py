@@ -83,41 +83,70 @@ def simulate(region=None, members_pct=0.0, risk_score_pct=0.0, inpatient_cost_pc
             "baseline_margin": mb, "scenario_margin": ms, "margin_change": ms - mb,
             "baseline_mer": merb, "scenario_mer": mers, "mer_change_pts": (mers - merb) * 100,
             "pd_risk_share_offset": risk_share_offset,
-            "note": "Deterministic scenario on the RF2026Q3 baseline; the Part D risk-share offset is approximate."}
+            "note": f"Deterministic scenario on the {LATEST_FORECAST} baseline; the Part D risk-share offset is approximate."}
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### "If current run-rates persist": the predictive-risk scenario
-# MAGIC Lever values are taken from the **measured** September drivers (Phase 2 tables), not typed in by hand. This answers "what if nothing changes?"
+# MAGIC ### "If current run-rates persist": the predictive-risk scenarios
+# MAGIC v2: scenarios are built **automatically from the top P1/P2 driver issues** (no hard-coded region or line).
+# MAGIC Each lever value is the **measured** gap in the latest complete month, taken from the Phase 2 tables. Each scenario also gets a "half recovered" twin, so actions can be sized.
+# MAGIC
+# MAGIC | Driver line | Lever | Measured value used |
+# MAGIC |---|---|---|
+# MAGIC | MA_RAR_COMPUTED | risk_score_pct | risk-score % gap (region) from `gold_revenue_drivers`, else the line's % variance |
+# MAGIC | FFS_INPATIENT | inpatient_cost_pct | cost-per-admit % gap (region) from `gold_inpatient_drivers`, else the line's % variance |
+# MAGIC | PARTB_NET_PAID | partb_pct | the line's % variance |
+# MAGIC | PD_BRAND / PD_SPECIALTY | pd_claims_pct | combined brand + specialty % variance |
 
 # COMMAND ----------
 
 LATEST_COMPLETE = spark.sql(f"SELECT MAX(month) m FROM {fqn('fact_actual_drivers')} WHERE claims_completion_pct >= {MIN_CLAIMS_COMPLETION}").first().m
 rd = spark.table(fqn("gold_revenue_drivers")).filter(f"month = DATE'{LATEST_COMPLETE}' AND basis = 'vs Latest Forecast'").toPandas()
 ipd = spark.table(fqn("gold_inpatient_drivers")).filter(f"month = DATE'{LATEST_COMPLETE}' AND basis = 'vs Latest Forecast'").toPandas()
-v = spark.table(fqn("gold_forecast_variance")).filter(
-    f"month = DATE'{LATEST_COMPLETE}' AND basis = 'vs Latest Forecast' AND level = 'Total'").toPandas().set_index("component_code")
+vv = spark.table(fqn("gold_forecast_variance")).filter(
+    f"month = DATE'{LATEST_COMPLETE}' AND basis = 'vs Latest Forecast' AND level IN ('Total','Region')").toPandas()
+pri = spark.table(fqn("gold_issue_priority")).toPandas()
 
-central_risk = float(rd[rd.tier1_region == "Central"].risk_score_var_pct.iloc[0])
-central_ip = float(ipd[ipd.tier1_region == "Central"].unit_cost_var_pct.iloc[0])
-partb = float(v.loc["PARTB_NET_PAID", "variance_pct"])
-pdc = float((v.loc["PD_BRAND", "variance_total"] + v.loc["PD_SPECIALTY", "variance_total"]) /
-            (v.loc["PD_BRAND", "forecast_total"] + v.loc["PD_SPECIALTY", "forecast_total"]))
+LEVER = {"MA_RAR_COMPUTED": ("risk_score_pct", "Risk-score gap"), "FFS_INPATIENT": ("inpatient_cost_pct", "Inpatient unit cost"),
+         "PARTB_NET_PAID": ("partb_pct", "Part B drug run-rate"), "PD_BRAND": ("pd_claims_pct", "Part D brand + specialty run-rate"),
+         "PD_SPECIALTY": ("pd_claims_pct", "Part D brand + specialty run-rate")}
 
-scen = {
-  "A. Central risk-score gap persists":  simulate("Central", risk_score_pct=central_risk),
-  "B. Central inpatient contract":       simulate("Central", inpatient_cost_pct=central_ip),
-  "C. Part B drug run-rate persists":    simulate(None, partb_pct=partb),
-  "D. Part D brand+specialty run-rate":  simulate(None, pd_claims_pct=pdc),
-  "E. Half of the Part B surge reversed by site-of-care steering": simulate(None, partb_pct=partb / 2),
-}
-scen_df = pd.DataFrame([{**{"scenario": k}, **{x: y for x, y in r.items() if x != "levers"}, "levers": json.dumps(r["levers"])} for k, r in scen.items()])
-save_table(scen_df, "gold_scenarios", "What-if scenarios on the reforecast baseline")
+def measured(code, level, member):
+    """Lever value = the measured gap for this line at this place, in the latest complete month."""
+    reg = member if level == "Region" else None
+    if code == "MA_RAR_COMPUTED" and reg is not None and (rd.tier1_region == reg).any():
+        return float(rd[rd.tier1_region == reg].risk_score_var_pct.iloc[0])
+    if code == "FFS_INPATIENT" and reg is not None and (ipd.tier1_region == reg).any():
+        return float(ipd[ipd.tier1_region == reg].unit_cost_var_pct.iloc[0])
+    x = vv[(vv.level == level) & (vv.member == member)].set_index("component_code")
+    if code in ("PD_BRAND", "PD_SPECIALTY"):
+        return float((x.loc["PD_BRAND", "variance_total"] + x.loc["PD_SPECIALTY", "variance_total"]) /
+                     (x.loc["PD_BRAND", "forecast_total"] + x.loc["PD_SPECIALTY", "forecast_total"]))
+    return float(x.loc[code, "variance_pct"])
+
+cands = pri[pri.issue_role.str.startswith("Driver") & pri.priority.isin(["P1", "P2"]) & pri.level.isin(["Total", "Region"])
+            & pri.component_code.isin(list(LEVER))].sort_values("priority_score", ascending=False)
+rows, seen = [], set()
+for r in cands.itertuples():
+    lever, label = LEVER[r.component_code]
+    key = (lever, r.level, r.member)
+    if key in seen or len(seen) >= 6:
+        continue
+    seen.add(key)
+    val = measured(r.component_code, r.level, r.member)
+    region = r.member if r.level == "Region" else None
+    where = r.member if region else "all regions"
+    for kind, factor in (("persists", 1.0), ("half recovered", 0.5)):
+        res = simulate(region, **{lever: val * factor})
+        rows.append({"scenario": f"{label} {kind} ({where})", "scenario_kind": kind, "issue_id": r.issue_id,
+                     "component_code": r.component_code, **{x: y for x, y in res.items() if x != "levers"},
+                     "levers": json.dumps(res["levers"])})
+scen_df = pd.DataFrame(rows)
+save_table(scen_df, "gold_scenarios", "What-if scenarios derived from the top driver issues")
 print(scen_df[["scenario", "margin_change", "mer_change_pts", "pd_risk_share_offset"]]
       .assign(margin_change=lambda d: (d.margin_change / 1e6).round(1), pd_risk_share_offset=lambda d: (d.pd_risk_share_offset / 1e6).round(1))
       .round(2).to_string(index=False))
-print("levers used:", {k: round(x, 4) for k, x in dict(central_risk=central_risk, central_ip=central_ip, partb=partb, pdc=pdc).items()})
 
 # COMMAND ----------
 
@@ -157,10 +186,11 @@ SELECT base_rev - base_exp AS baseline_margin,
        scen_exp / (scen_rev - 0.02 * rar_delta + IF({pd_claims_pct} > 0, 0.5 * GREATEST(0, pd_base * {pd_claims_pct} - 0.05 * pd_base), 0)) AS scenario_mer
 FROM k
 """
-lit = WHATIF_SQL.format(baseline=fqn("whatif_baseline"), dim_component=fqn("dim_component"), region="'Central'",
-                        members_pct=0.0, risk_score_pct=central_risk, inpatient_cost_pct=central_ip, partb_pct=0.0, pd_claims_pct=0.0)
+TEST_REGION = sorted(base.region.unique())[0]          # v2: any region in your data; levers are arbitrary test values
+lit = WHATIF_SQL.format(baseline=fqn("whatif_baseline"), dim_component=fqn("dim_component"), region=f"'{TEST_REGION}'",
+                        members_pct=0.01, risk_score_pct=-0.02, inpatient_cost_pct=0.05, partb_pct=0.3, pd_claims_pct=0.08)
 sql_res = spark.sql(lit).first()
-py_res = simulate("Central", risk_score_pct=central_risk, inpatient_cost_pct=central_ip)
+py_res = simulate(TEST_REGION, members_pct=0.01, risk_score_pct=-0.02, inpatient_cost_pct=0.05, partb_pct=0.3, pd_claims_pct=0.08)
 print(f"SQL margin change {(sql_res.scenario_margin - sql_res.baseline_margin)/1e6:,.3f}M | Python {py_res['margin_change']/1e6:,.3f}M")
 assert abs((sql_res.scenario_margin - sql_res.baseline_margin) - py_res["margin_change"]) < 1_000, "SQL and Python simulators disagree"
 
@@ -173,16 +203,17 @@ RETURNS TABLE (priority STRING, issue_id STRING, line STRING, where_ STRING, dir
 COMMENT 'Ranked forecast issues (drivers) from the Forecast Intelligence priority table. Use first for "what matters most".'
 RETURN SELECT priority, issue_id, component_name, concat(level, ': ', member), favorability, impact_usd, CAST(abs(streak_months) AS INT)
        FROM {fqn('gold_issue_priority')} WHERE issue_role LIKE 'Driver%' AND priority IN ('P1','P2','P3')
-       ORDER BY priority, priority_score DESC LIMIT n
+       QUALIFY row_number() OVER (ORDER BY priority, priority_score DESC) <= fi_top_issues.n   -- v2: no LIMIT on a parameter
+       ORDER BY priority, priority_score DESC
 """)
 spark.sql(f"""
 CREATE OR REPLACE FUNCTION {fqn('fi_variance')}(line_code STRING COMMENT 'Component code, e.g. UNDERWRITING_MARGIN, PARTB_NET_PAID',
                                                 level_name STRING COMMENT 'Total, Region, Market, Contract, Plan or Product',
                                                 member_name STRING COMMENT 'e.g. Summit Medicare, Central, OH, H2001, OH HMO, DSNP')
 RETURNS TABLE (month DATE, basis STRING, actual DOUBLE, forecast DOUBLE, variance DOUBLE, variance_pct DOUBLE, actual_pmpm DOUBLE, forecast_pmpm DOUBLE, ytd_variance DOUBLE)
-COMMENT 'Monthly actual vs forecast for one line at one level, 2026, both bases.'
-RETURN SELECT month, basis, actual_total, forecast_total, variance_total, variance_pct, actual_pmpm, forecast_pmpm, ytd_variance
-       FROM {fqn('gold_variance_trend')} WHERE component_code = line_code AND level = level_name AND member = member_name AND year(month) = 2026
+COMMENT 'Monthly actual vs forecast for one line at one level, all months, both bases.'
+RETURN SELECT CAST(month AS DATE), basis, actual_total, forecast_total, variance_total, variance_pct, actual_pmpm, forecast_pmpm, ytd_variance
+       FROM {fqn('gold_variance_trend')} WHERE component_code = line_code AND level = level_name AND member = member_name
        ORDER BY month, basis
 """)
 spark.sql(f"""
@@ -195,26 +226,35 @@ spark.sql(f"""
 CREATE OR REPLACE FUNCTION {fqn('fi_margin_bridge')}(level_name STRING, member_name STRING, period_name STRING COMMENT 'Month or YTD')
 RETURNS TABLE (step_order INT, step STRING, margin_impact DOUBLE)
 COMMENT 'Underwriting margin bridge vs latest forecast: which P&L lines moved margin.'
-RETURN SELECT step_order, step_name, margin_impact FROM {fqn('gold_margin_bridge')}
+RETURN SELECT CAST(step_order AS INT), step_name, margin_impact FROM {fqn('gold_margin_bridge')}
        WHERE basis = 'vs Latest Forecast' AND level = level_name AND member = member_name AND period = period_name ORDER BY step_order
 """)
-spark.sql(f"""
+# v2: if your runtime does not allow vector_search() inside a SQL function, this one statement fails;
+# the other tools still register, and agents can use the AI Search managed MCP server for documents instead.
+try:
+  spark.sql(f"""
 CREATE OR REPLACE FUNCTION {fqn('fi_search_docs')}(question STRING COMMENT 'Natural-language search over memos and past explanations')
 RETURNS TABLE (title STRING, chunk_text STRING, score DOUBLE)
 COMMENT 'Retrieves business context (contracting, CMS, pharmacy, methodology memos) relevant to a question.'
 RETURN SELECT title, chunk_text, search_score FROM vector_search(index => '{fqn('kb_chunks_index')}', query_text => question, num_results => 4)
 """)
+except Exception as e:
+  print("fi_search_docs not created:", str(e)[:300])
 # What-if as a SQL table function; parameters become the {placeholders} in WHATIF_SQL
 spark.sql(f"""
 CREATE OR REPLACE FUNCTION {fqn('fi_what_if')}(
-  region STRING COMMENT 'East, Central, South, West, or NULL for all', members_pct DOUBLE, risk_score_pct DOUBLE,
-  inpatient_cost_pct DOUBLE, partb_pct DOUBLE, pd_claims_pct DOUBLE)
+  p_region STRING COMMENT 'Region name, or NULL for all', p_members_pct DOUBLE, p_risk_score_pct DOUBLE,
+  p_inpatient_cost_pct DOUBLE, p_partb_pct DOUBLE, p_pd_claims_pct DOUBLE)
 RETURNS TABLE (baseline_margin DOUBLE, scenario_margin DOUBLE, baseline_mer DOUBLE, scenario_mer DOUBLE)
-COMMENT 'Deterministic what-if on the RF2026Q3 baseline (Nov 2026 - Jun 2027). Percentages as decimals, e.g. -0.025.'
-RETURN {WHATIF_SQL.format(baseline=fqn('whatif_baseline'), dim_component=fqn('dim_component'), region='region', members_pct='members_pct',
-                          risk_score_pct='risk_score_pct', inpatient_cost_pct='inpatient_cost_pct', partb_pct='partb_pct', pd_claims_pct='pd_claims_pct')}
+COMMENT 'Deterministic what-if on the {LATEST_FORECAST} baseline (months after {REPORT_MONTH}). Percentages as decimals, e.g. -0.025.'
+RETURN {WHATIF_SQL.format(baseline=fqn('whatif_baseline'), dim_component=fqn('dim_component'), region='fi_what_if.p_region',
+                          members_pct='fi_what_if.p_members_pct', risk_score_pct='fi_what_if.p_risk_score_pct',
+                          inpatient_cost_pct='fi_what_if.p_inpatient_cost_pct', partb_pct='fi_what_if.p_partb_pct',
+                          pd_claims_pct='fi_what_if.p_pd_claims_pct')}
 """)
-display(spark.sql(f"SELECT * FROM {fqn('fi_what_if')}('Central', 0, -0.026, 0.09, 0, 0)"))
+# v2: parameters are prefixed p_ and qualified with the function name. A table column with the same name as a parameter
+# (here `region`) would otherwise win, and the region filter would silently compare the column with itself.
+display(spark.sql(f"SELECT * FROM {fqn('fi_what_if')}('{TEST_REGION}', 0, -0.02, 0.05, 0, 0)"))
 
 # COMMAND ----------
 
@@ -245,9 +285,10 @@ TOOLS = {
   "margin_bridge": (lambda level_name, member_name, period_name="Month": sql_tool("fi_margin_bridge", level_name, member_name, period_name),
                     {"level_name": {"type": "string"}, "member_name": {"type": "string"}, "period_name": {"type": "string"}}, "Margin bridge."),
   "search_docs":   (lambda question: sql_tool("fi_search_docs", question), {"question": {"type": "string"}}, "Search memos for business context."),
-  "what_if":       (lambda region=None, members_pct=0, risk_score_pct=0, inpatient_cost_pct=0, partb_pct=0, pd_claims_pct=0:
-                        sql_tool("fi_what_if", region, float(members_pct), float(risk_score_pct), float(inpatient_cost_pct), float(partb_pct), float(pd_claims_pct)),
-                    {"region": {"type": ["string", "null"]}, "members_pct": {"type": "number"}, "risk_score_pct": {"type": "number"},
+  "what_if":       (lambda region="All", members_pct=0, risk_score_pct=0, inpatient_cost_pct=0, partb_pct=0, pd_claims_pct=0:
+                        sql_tool("fi_what_if", None if str(region).lower() in ("all", "none", "") else region, float(members_pct),
+                                 float(risk_score_pct), float(inpatient_cost_pct), float(partb_pct), float(pd_claims_pct)),
+                    {"region": {"type": "string", "description": "Region name or 'All'"}, "members_pct": {"type": "number"}, "risk_score_pct": {"type": "number"},
                      "inpatient_cost_pct": {"type": "number"}, "partb_pct": {"type": "number"}, "pd_claims_pct": {"type": "number"}},
                     "Deterministic what-if on the reforecast; percentages as decimals."),
 }

@@ -1,12 +1,28 @@
-# Databricks Asset Bundle job: monthly Forecast Intelligence refresh.
-# Deploy with:  databricks bundle deploy  (see databricks.yml)   Free Edition: max 5 concurrent tasks — this job runs tasks in sequence.
+# Databricks Asset Bundle job: monthly Forecast Intelligence refresh (v2).
+# Job parameters are passed to every notebook as widgets (catalog, schema, use_llm, llm_endpoint, report_month).
+# Compute: tasks run on serverless jobs compute when it is enabled in your workspace. If it is not, uncomment the
+# job_clusters block and add `job_cluster_key: fi_cluster` to every task.
 resources:
   jobs:
     forecast_intel_monthly:
-      name: forecast-intel-monthly
+      name: forecast-intel-monthly-${bundle.target}
+      parameters:
+        - { name: catalog,      default: "${var.catalog}" }
+        - { name: schema,       default: "${var.schema}" }
+        - { name: use_llm,      default: "${var.use_llm}" }
+        - { name: llm_endpoint, default: "${var.llm_endpoint}" }
+        - { name: report_month, default: "" }
       schedule:
         quartz_cron_expression: "0 0 7 12 * ?"     # 07:00 on the 12th, after the actuals load
         timezone_id: "America/New_York"
+        pause_status: PAUSED                        # un-pause after the first successful manual run
+      # job_clusters:
+      #   - job_cluster_key: fi_cluster
+      #     new_cluster:
+      #       spark_version: 17.3.x-scala2.13        # pandas 2.x; 15.4 LTS or newer is the minimum for ai_query
+      #       node_type_id: Standard_D4ds_v5          # Azure example; use your company's approved node type
+      #       num_workers: 1
+      #       data_security_mode: SINGLE_USER         # or USER_ISOLATION (standard access mode)
       tasks:
         - task_key: phase1_variance
           notebook_task: { notebook_path: ../notebooks/10_phase1_variance_and_alerts.py }
@@ -35,4 +51,4 @@ resources:
           depends_on: [ { task_key: phase3_summary_hitl } ]
           notebook_task: { notebook_path: ../notebooks/40_powerbi_semantic_views.py }
       email_notifications:
-        on_failure: [ "you@example.com" ]
+        on_failure: [ "${workspace.current_user.userName}" ]

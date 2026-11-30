@@ -127,21 +127,27 @@ print(spark.table(fqn("gold_component_monthly")).count(), "rows")
 # MAGIC %md
 # MAGIC ## Step 4 · Actual vs forecast
 # MAGIC Two comparison bases, as finance teams usually report:
-# MAGIC * **vs Latest Forecast** — the most recent version covering that month (BUD2026 for Jan–Jun 2026, RF2026Q3 from Jul 2026)
-# MAGIC * **vs Budget** — the annual budget (BUD2025 for 2025, BUD2026 for 2026)
+# MAGIC * **vs Latest Forecast** — the most recently created version whose horizon covers that month (synthetic data: BUD2026 for Jan–Jun 2026, RF2026Q3 from Jul 2026)
+# MAGIC * **vs Budget** — the most recently created *Budget* version covering that month
+# MAGIC
+# MAGIC v2: the mapping is built from `dim_forecast_version`, so new forecast versions are picked up without code changes.
 # MAGIC
 # MAGIC `favorable` uses the component's direction: revenue above forecast is favourable, expense above forecast is unfavourable.
 # MAGIC Ratios (MER, MA MER, PD MER) are recalculated from totals at each level, and their variance is stated in percentage points.
 
 # COMMAND ----------
 
+fv = spark.table(fqn("dim_forecast_version")).toPandas()
+for c in ["created_month", "horizon_start", "horizon_end"]:
+    fv[c] = pd.to_datetime(fv[c])
 compare = []
-for m in pd.date_range("2025-01-01", "2026-12-01", freq="MS"):
-    if m.year == 2025:
-        compare += [(m.date(), "vs Budget", "BUD2025"), (m.date(), "vs Latest Forecast", "BUD2025")]
-    else:
-        compare += [(m.date(), "vs Budget", "BUD2026"),
-                    (m.date(), "vs Latest Forecast", "RF2026Q3" if m.month >= 7 else "BUD2026")]
+for m in pd.date_range(fv.horizon_start.min(), fv.horizon_end.max(), freq="MS"):
+    cover = fv[(fv.horizon_start <= m) & (fv.horizon_end >= m)].sort_values("created_month")
+    if cover.empty:
+        continue
+    budget = cover[cover.version_type.str.startswith("Budget")]
+    compare.append((m.date(), "vs Latest Forecast", cover.forecast_version.iloc[-1]))
+    compare.append((m.date(), "vs Budget", (budget if len(budget) else cover).forecast_version.iloc[-1]))
 spark.createDataFrame(pd.DataFrame(compare, columns=["month", "basis", "forecast_version"])).createOrReplaceTempView("compare_map")
 
 var_amt = spark.sql(f"""
@@ -226,7 +232,10 @@ def streak(df):
         prev = s
         out.append(int(run * s))      # positive = favourable streak, negative = unfavourable streak
     return pd.Series(out, index=df.index)
-v["streak_months"] = g.apply(streak, include_groups=False).reset_index(level=[0, 1, 2, 3], drop=True)
+# v2: plain loop instead of groupby.apply(include_groups=...), which needs pandas >= 2.2 (DBR 16.4 LTS ships 1.5.3)
+v["streak_months"] = 0
+for _, idx in v.groupby(["basis", "level", "member", "component_code"], sort=False).groups.items():
+    v.loc[idx, "streak_months"] = streak(v.loc[idx]).values
 
 base_val = np.where(v.is_ratio | (v.component_code == "MEMBERSHIP"), v.actual_total, v.actual_pmpm)
 v["actual_level_value"] = base_val
@@ -315,7 +324,8 @@ def build_alerts(month):
         out.append({**r.to_dict(), "alert_types": ",".join(types), "severity": sev})
     return pd.DataFrame(out)
 
-alerts = pd.concat([build_alerts(m) for m in ["2026-08-01", "2026-09-01", REPORT_MONTH]], ignore_index=True)
+ALERT_MONTHS = [(pd.Timestamp(REPORT_MONTH) - pd.DateOffset(months=k)).strftime("%Y-%m-%d") for k in (2, 1, 0)]
+alerts = pd.concat([build_alerts(m) for m in ALERT_MONTHS], ignore_index=True)
 alerts["alert_id"] = (alerts.month.astype(str) + "|" + alerts.level + "|" + alerts.member + "|" + alerts.component_code)
 alerts["sev_rank"] = alerts.severity.map({"High": 1, "Medium": 2, "Low": 3})
 alerts = alerts.sort_values(["month", "sev_rank", "level_order"], ascending=[False, True, True])

@@ -1,4 +1,4 @@
-# Forecast Intelligence (FI) — code package
+# Forecast Intelligence (FI) — code package (v2, enterprise-ready)
 
 AI insights layer on top of a Medicare Advantage + Part D forecast (Power BI "Forecast Summary"), built on Databricks.
 All data is synthetic. See the handbook doc for the full walkthrough.
@@ -8,6 +8,7 @@ All data is synthetic. See the handbook doc for the full walkthrough.
 ```
 notebooks/                       Databricks notebook sources (.py) — import via Workspace → Import
   00_config.py                   catalog/schema, model endpoints, thresholds, save_table helper
+  02_map_company_tables.py       v2: template views mapping company tables into the 9 input shapes + validation checks
   01_generate_synthetic_data.py  9 tables: dim_plan, dim_component, dim_forecast_version, fact_actual_drivers,
                                  fact_actual_components, fact_forecast_drivers, fact_forecast_components,
                                  fact_business_events, kb_documents
@@ -27,6 +28,12 @@ databricks.yml                   Asset Bundle targets: free / client
 samples/                         evidence package, illustrative LLM output, validator results
 tools/local_run.py               runs the notebooks locally with PySpark (used to test this package)
 ```
+
+## v2 changes (enterprise workspace)
+Widgets/job parameters for catalog, schema and LLM settings; periods and versions derived from data; pandas 1.5 compatibility;
+SQL-function parameter fix (fi_what_if p_* parameters); QUALIFY instead of LIMIT on a parameter; generic scenarios and
+recommendation playbook; typed approval columns and parameter markers; LLM JSON fallbacks; explicit MLflow experiment;
+app run() for writes; company_dev / company_prod bundle targets. Details: Enterprise Deployment Handbook, Section 2.
 
 ## Run order (Databricks Free Edition)
 

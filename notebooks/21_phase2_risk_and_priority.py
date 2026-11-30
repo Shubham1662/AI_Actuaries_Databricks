@@ -37,7 +37,9 @@ lf["measure"] = np.where(lf.is_ratio, lf.variance_total * 100, lf.variance_pct *
 
 # COMMAND ----------
 
-base = lf[(lf.month < pd.Timestamp("2026-07-01")) & lf.level.isin(["Total", "Region", "Product"])]
+fv = spark.table(fqn("dim_forecast_version")).toPandas()
+HISTORY_END = pd.Timestamp(fv.loc[fv.forecast_version == LATEST_FORECAST, "horizon_start"].iloc[0])   # v2: no hard-coded date
+base = lf[(lf.month < HISTORY_END) & lf.level.isin(["Total", "Region", "Product"])]
 hist = base.groupby(["level", "member", "component_code"]).measure.agg(hist_mean="mean", hist_std="std", hist_n="count").reset_index()
 hist["hist_mape"] = base.assign(a=base.measure.abs()).groupby(["level", "member", "component_code"]).a.mean().values
 save_table(hist, "gold_forecast_error_history", "Typical forecast error by component and level (2025 back-test + 2026 H1)")
@@ -73,6 +75,8 @@ save_table(ml, "gold_ml_anomalies", "Isolation Forest anomaly scores for compone
 
 try:  # MLflow tracking (works on Databricks; skipped if MLflow is not installed locally)
     import mlflow
+    user = spark.sql("SELECT current_user() u").first().u
+    mlflow.set_experiment(MLFLOW_EXPERIMENT or f"/Users/{user}/forecast_intel")   # v2: explicit experiment (needed in jobs / Git folders)
     with mlflow.start_run(run_name="fi_isolation_forest"):
         mlflow.log_params({"n_estimators": 300, "contamination": 0.02, "features": "variance_pct,mom_change_pct,roll3_pct,streak"})
         mlflow.log_metric("n_flagged", int(feat.is_ml_anomaly.sum()))
